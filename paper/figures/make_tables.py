@@ -538,7 +538,10 @@ def tab_audit() -> str:
         if p in ("scene.RTS", "wait.RTSWL"):
             out.append("    \\midrule")
     out.append("    \\midrule")
-    for lab, p in (("neural net, pedestrian only$^\\S$", "dscene.base"), ("neural net $+$ scene$^\\S$", "dscene.scene")):
+    for lab, p in (
+        ("neural net, pedestrian only$^\\S$", "dscene.base"),
+        ("neural net $+$ scene$^\\S$", "dscene.scene"),
+    ):
         out.append(f"    {lab} & {V(p + '.who')} & {V(p + '.when')} & {V(p + '.auc')} & {V(p + '.det.pw.205')} & "
                    f"{V(p + '.det.pt.205')} & {V(p + '.det.pt.41')} \\\\")
     out.append("    \\midrule")
@@ -659,7 +662,7 @@ def whendist_numbers() -> None:
     """POST HOC when score split by how far ahead the negative window's crossing starts (whowhen_posthoc/)."""
     w = json.loads(SOURCES["whendist"].read_text())
     src = "outputs/diagnostics/whowhen_posthoc/when_by_distance.json (POST HOC)"
-    for col, share in zip(WD_COLS, w["share"]):
+    for col, share in zip(WD_COLS, w["share"], strict=False):
         put(f"ph.wd.share.{col}", f"{100 * share:.0f}", src)
     for arm, tag in WD_ARMS.items():
         for col, m in zip(WD_COLS, w["arms"][arm]["mean"], strict=True):

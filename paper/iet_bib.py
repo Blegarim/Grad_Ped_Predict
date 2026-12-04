@@ -59,7 +59,7 @@ def initials(given: str) -> str:
 def one_author(name: str) -> str:
     name = name.strip()
     if "," in name:
-        last, given = [s.strip() for s in name.split(",", 1)]
+        last, given = (s.strip() for s in name.split(",", 1))
     else:
         parts = name.split()
         last, given = parts[-1], " ".join(parts[:-1])

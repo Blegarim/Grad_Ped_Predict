@@ -1,214 +1,134 @@
-# Grad_Ped_Predict
+# Pedestrian Crossing Prediction on PIE
 
-Multimodal **pedestrian behavior prediction** on the **PIE dataset**. From a short sequence of dashcam
-video frames the model jointly predicts three binary tasks for each pedestrian:
+[![CI](https://github.com/Blegarim/Grad_Ped_Predict/actions/workflows/ci.yml/badge.svg)](https://github.com/Blegarim/Grad_Ped_Predict/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-- **actions** — walking vs standing
-- **looks** — looking toward traffic or not
-- **crosses** — will cross the road soon
+> **Paper:** V. B. Nguyen, B. Hossain, M. A. S. Kamal, K. Yamada.
+> *Who Crosses and When: What Event-Anchored Benchmarks Measure in Pedestrian Crossing Prediction.*
+> AIAM 2026, IET Conference Proceedings. LaTeX source in [`paper/`](paper/).
 
-The codebase is clean, tested, and config-driven: typed dataclass configs, a single shared metric path,
-golden characterization tests, and a ruff + pytest gate. See [CLAUDE.md](CLAUDE.md) for the full
-architecture, the output-dict contract, and the imbalance policy.
+A PyTorch codebase for predicting whether a pedestrian is about to cross the road, from dashcam video in the
+[PIE dataset](https://data.nvision2.eecs.yorku.ca/PIE_dataset/). It contains a multimodal model (vision
+transformer + motion encoder + cross-attention), pose-keypoint and boosted-tree models, and the evaluation
+code behind the paper.
 
-> **About this README.** It is a stable, whole-repo overview — the problem, the architecture, the layout,
-> and how to set things up and run them. Update it only when the architecture, layout, or setup genuinely
-> change.
+## What the paper found
 
-## Architecture
+The standard benchmark (the **anchored** protocol) labels a few windows per pedestrian, 1–2 s before a
+reference moment. A car on the road instead sees every pedestrian continuously and has to decide at every
+moment (the **streaming** setting). We split the streaming question into two parts: ***who*** will cross,
+and ***when*** the crossing starts.
+
+Models trained on the anchored benchmark rank *who* well but get *when* backwards, so their score collapses
+to chance on streaming data:
+
+| Model | Trained on | AUC, anchored test | AUC, streaming test | *who* AUC | *when* AUC | Crossers detected at 205 false alarms/h |
+|---|---|---:|---:|---:|---:|---:|
+| Neural net | anchored (standard) | 0.889 | **0.516** | 0.799 | **0.414** | 15.1 % |
+| Neural net | streaming | 0.696 | 0.783 | 0.766 | 0.753 | 42.3 % |
+| Boosted trees | anchored (standard) | 0.948 | **0.471** | 0.839 | **0.356** | 22.1 % |
+| Boosted trees | streaming | 0.707 | **0.821** | 0.755 | **0.805** | **51.4 %** |
+
+*Who*, *when* and detection are measured on the streaming test split. Mean over 3 seeds (neural net) and 5
+seeds (trees). Both learners use the same input: 23 whole-body pose keypoints (DWPose) plus bounding-box
+motion and ego speed per frame.
+
+Other findings:
+
+- **Scene context helps *who*, not *when*.** Adding traffic lights, traffic and road layout raises *who*
+  from 0.755 to 0.853, above PIE's human intention rating (0.739). No input we tried raised *when* by more
+  than 0.043.
+- **Per-pedestrian detection.** With scene inputs, the trees warn 92.3 % of crossing pedestrians in time at
+  205 false alarms per hour.
+- **A timing (hazard) objective does not beat binary training** on the same windows, consistent with
+  inputs that carry little timing signal.
+
+Each study's plan was written and committed before its first result (`PREREG.md` files in
+[`outputs/diagnostics/`](outputs/diagnostics/)).
+
+## Model
 
 ```
-context crop frames → ViT_Hierarchical  ──┐
-                                          ├→ CrossAttentionModule → EnsembleModel → {actions, looks, crosses}
-tight crop + motion → MotionEncoder    ───┘
+context crop frames → ViT backbone    ──┐
+                                        ├→ cross-attention → per-task heads → {actions, looks, crosses}
+tight crop + motion → motion encoder  ──┘
 ```
+
+The full model jointly predicts three binary tasks per pedestrian: walking vs standing, looking at traffic
+or not, and crossing soon.
 
 | Component | Role |
 |---|---|
-| `ViT_Hierarchical` | Hierarchical windowed-attention ViT over context crops (A1 monotonic stage schedule `[48,96,192,384]`, 7×7 windows) → `[B, T, d_model]`. Swappable via `model.vit_backbone` (RQ1); the default is the pretrained `tiny_vit_5m_224`, frozen — the baselines' recipe — and `legacy` selects this from-scratch module. |
-| `MotionEncoder` | Temporal CNN over tight crops + Conv1d motion stack + GRU + attention → `[B, T, d_model]`. |
-| `CrossAttentionModule` | Cross-attention (query=motion, key/value=image) → temporal pooling → per-task heads. |
-| `EnsembleModel` | Wires the branches (LayerNorm before fusion); ablations swap or drop a branch. |
+| ViT backbone | Pretrained `tiny_vit_5m_224` (frozen) over the context crop, or a from-scratch hierarchical windowed-attention ViT. |
+| `MotionEncoder` | Temporal CNN over tight crops + Conv1d on box motion + GRU + attention. |
+| `CrossAttentionModule` | Motion features query image features, then temporal pooling and per-task heads. |
+| `EnsembleModel` | Wires the branches together; ablations swap or drop a branch. |
 
-A unified `d_model = 128` is shared across every module, and models are selected through a typed registry
-(`full`, `ped_local`, `kinematics_only`, `visual_only`, `vanilla_concat`, `pose_kinematics`, `pose_full`).
-The output-dict contract, the severe `crosses` class imbalance, and the single imbalance policy are
-documented in [CLAUDE.md](CLAUDE.md).
+All modules share `d_model = 128`. Models are chosen through a typed registry: `full`, `ped_local`,
+`kinematics_only`, `visual_only`, `vanilla_concat`, `pose_kinematics`, `pose_full`. The pose variants
+replace or extend the box motion with 2D pose keypoints.
 
-**Pose-keypoint arm**: tests whether 2D pose is a cleaner
-geometric substitute for the noisy tight crop. `scripts/extract_pose.py` runs a bbox-conditioned
-whole-body extractor (DWPose via `rtmlib`, PIE GT boxes as the person prior) once per unique frame and
-caches raw `[23, 3]` keypoints; with `pose.enabled` the LMDB build stores them and the dataset builds a
-49-dim bbox-normalized feature block (15 joint coords + confidences + head/body facing angles) at read
-time, concatenated onto the image-normalized 9-dim motion vector (`motion_dim=58`,
-`model.motion_norm=none`). `pose_kinematics` is the pixel-free arm (`KinematicsOnlyModel` on the 58-dim
-input); `pose_full` swaps the full model's motion branch for it (pose as the cross-attention query — no
-tight crop). Raw keypoints are stored, features built at read time, so the normalization/angle math stays
-iterable without re-extraction; all pose math lives in [data/pose.py](src/pedpredict/data/pose.py).
+## Engineering
+
+- **Installable package** (`src/pedpredict/`) with thin one-job CLIs in `scripts/`.
+- **Typed configs.** Every parameter lives in `configs/*.yaml`, loaded into frozen dataclasses and
+  overridable from the CLI (`--set train.lr=5e-5`). The resolved config is saved with every run.
+- **Fast data path.** PIE → sequence windows → LMDB chunks (JPEG crops + motion + labels), with a
+  disk-bounded, resumable build for the training split.
+- **Tests and CI.** Unit tests plus golden tests that pin module numerics; ruff + pytest run on every push
+  (GitHub Actions) and as pre-commit hooks.
+- **Honest evaluation.** Thresholds are tuned on validation and frozen for test. Seeds are pooled and
+  reported as mean ± sd.
 
 ## Repository layout
 
 ```
-src/pedpredict/        # installable package (pip install -e .)
-  config/   schema.py loader.py    # yaml → dataclass → argparse override merge
-            diff.py                # field-level config diff (campaign comparability check)
-  paths.py
-  utils/    seed device amp memory logging
-  data/     pie_sequences pie_annotations transforms lmdb_writer lmdb_dataset lmdb_warm
-            balance augment collate sampler stats pose
-            onset_stats onset_target                     # onset-timing arm
-            feature_cache                                # recipe v2: cached frozen-backbone features
-            reshuffle                                    # global shuffle-rewrite of the train chunks
-            input_stats                                  # pose-arm read-path mean/std (pose.input_stats)
-            scene_lookup                                 # deep scene arm: encoded scene per window (data.scene_features)
-  models/   vit timm_backbone geometry motion_encoder cross_attention ensemble ablations heads registry
-  losses/   multitask onset
-  training/ trainer chunk_loader callbacks schedule metrics distribution
-  eval/     evaluate benchmark inference onset_timing detection_curve
-            paired_bootstrap                             # paired pedestrian bootstrap of detection-rate gaps
-            window_features tree_study tree_study_report # LMDB-free window export + the pre-registered tree study
-            scene_features                               # PIE scene / behaviour annotations per window (audits)
-  baselines/ tree                                       # boosted trees on window summaries: binary | hazard
-  viz/      plots qualitative
-  export/   onnx.py
-scripts/    # thin one-job CLIs (make_sequences, build_lmdb, train, evaluate, ...)
-configs/    paths.yaml data.yaml model.yaml train.yaml eval.yaml
-tests/      # unit + golden characterization tests; fixtures/golden/ pins module numerics
+src/pedpredict/
+  config/     yaml → dataclass → CLI override merge
+  data/       PIE parsing, LMDB writer/reader, sampling, augmentation, pose features
+  models/     ViT, motion encoder, cross-attention, ensemble, ablations, registry
+  losses/     multitask and hazard (time-to-crossing) losses
+  training/   trainer, schedules, metrics
+  eval/       evaluation, detection curves, bootstrap, tree study
+  baselines/  boosted trees on window summaries
+  viz/ export/
+scripts/      one-job CLIs (make_sequences, build_lmdb, train, evaluate, ...)
+configs/      paths.yaml data.yaml model.yaml train.yaml eval.yaml
+tests/        unit + golden characterization tests
+paper/        LaTeX source; tables and numbers are generated from result files
+docs/         full command reference and glossary
 ```
 
-## Configuration
+## Quick start
 
-Every parameter lives in `configs/*.yaml`, loaded into frozen typed dataclasses
-([config/schema.py](src/pedpredict/config/schema.py)) and overridable on the CLI — no hardcoded
-hyperparameters or paths in module code:
-
-```bash
-python scripts/<job>.py --set train.lr=5e-5 --set data.stride=5
-```
-
-The resolved config is dumped per run for reproducibility. Tracking is deliberately minimal: yaml + CSV,
-no Hydra, no W&B.
-
-## Data pipeline
-
-Offline → runtime, each stage a thin CLI in `scripts/` over a module in `data/`:
-
-```
-PIE → sequence windows → LMDB chunks (JPEG crops + motion/labels) → balance → augment → runtime dataset
-```
-
-For example, the first two stages:
-
-```bash
-python scripts/make_sequences.py --split all     # PIE → data/sequences/sequences_<split>.pkl (+ stats json)
-python scripts/make_sequences.py --benchmark     # TTE-protocol eval windows → sequences_test_benchmark.pkl
-python scripts/build_lmdb.py     --split val     # sequences → preprocessed_<split>/chunk_*.lmdb
-python scripts/build_lmdb.py     --split test_benchmark  # benchmark eval set → preprocessed_test_benchmark
-python scripts/build_lmdb_incremental.py --split train  # disk-bounded + resumable build (see setup.md)
-python scripts/balance_dataset.py                       # opt-in offline majority down-sample (default off)
-python scripts/augment_dataset.py                       # offline minority-class augmentation
-python scripts/extract_pose.py --split all              # pose arm: keypoint cache (--dry-run = synthetic)
-```
-
-`build_lmdb` needs every frame a split references staged on disk; `build_lmdb_incremental` extracts only
-the frames each chunk uses (cv2, byte-identical to PIE's extractor), builds the chunk, deletes the spent
-frames, and resumes from the last completed chunk — for train or any split too large to stage at once.
-
-Crops are stored un-normalized (JPEG); ImageNet normalization is applied at read time. The stored motion
-vector is 9-dim — `(cx, cy, dx, dy, w, h, dw, dh, ego_speed)`, frame-0 deltas zero, sliced to
-`data.motion_dim` at read time — documented channel-by-channel in
-[data/transforms.py](src/pedpredict/data/transforms.py); the LMDB key/value schema (incl. `track_id`)
-lives in [data/lmdb_writer.py](src/pedpredict/data/lmdb_writer.py).
-
-## Train, evaluate, export
-
-Config-first — override any field with `--set section.field=value`. The model is chosen by
-`eval.model_type` (`full` | `ped_local` | `kinematics_only` | `visual_only` | `vanilla_concat` |
-`pose_kinematics` | `pose_full`), **not** `model.*`.
-
-```bash
-python scripts/train.py    --set eval.model_type=full --set train.lr=5e-5
-python scripts/train.py    --resume outputs/runs/<run>/checkpoints/last.pth   # warm-resume an interrupted
-                                                 # run INTO its original run dir (train_log.csv appends);
-                                                 # re-pass the same --set flags — see setup.md §6
-python scripts/evaluate.py --split val  --checkpoint <best.pth>   # tune + store val thresholds, then…
-python scripts/evaluate.py --split test --checkpoint <best.pth>   # report at the frozen val thresholds
-python scripts/run_arm.py  --set eval.model_type=full ...         # full cross-protocol matrix for one arm:
-                                                 # trains on BOTH protocols (runner owns data.protocol) and
-                                                 # runs val+test × anchored+streaming per leg (10 steps);
-                                                 # same --set surface as train.py; --dry-run previews
-python scripts/report_distribution.py            # effective per-task sampler-draw distribution
-python scripts/count_labels.py                   # dataset-stats drift gate (nonzero exit on drift)
-python scripts/build_feature_cache.py --split all --verify-windows 64
-                                                 # recipe v2: decode context crops once, cache the
-                                                 # eval-mode backbone's features (+ flip / color variants
-                                                 # for train dirs); then train with
-                                                 # --set data.visual_input=cached_features
-python scripts/reshuffle_train_lmdb.py --dry-run # merge paths.lmdb_train dirs into ONE globally shuffled dir
-                                                 # (verbatim blob copy; labels/counts unchanged). Fixes the
-                                                 # block-ordered chunk visits (aug dir = minority only);
-                                                 # then --set "paths.lmdb_train=[preprocessed_train_shuffled]"
-                                                 # --meta-only: _meta records only (pixel-free runs), into a
-                                                 # dir named *_metaonly (image models are refused it)
-python scripts/compute_input_stats.py --out <stats.json> <pose bundle --set flags>
-                                                 # per-channel mean/std of the pose read-path vector (metas
-                                                 # only); train with --set pose.input_stats=<stats.json>.
-                                                 # Pixel-free models add --set data.visual_input=none (no
-                                                 # JPEG decode; NOT inherited by eval — pass it there too)
-python scripts/dump_onset_predictions.py --split test --checkpoint <best.pth> --out <dump.npz>
-                                                 # per-window probs, hazard logits + onset labels
-python scripts/report_detection_curve.py --arm "binary=<dump.npz>#p_frame"                                          --arm "hazard=<dump.npz>#p_readout"
-                                                 # THE PRIMARY METRIC: detection rate + lead time at
-                                                 # matched false-alarm budgets; repeat a label to pool
-                                                 # seeds (mean +- sd); no data needed
-python scripts/export_window_features.py --lmdb preprocessed_test --out outputs/features/pose58/test.npz \n    --check-dump <dump.npz>                      # pixel-free model inputs + labels -> one .npz (metas only,
-                                                 # raw, dump row order); --check-dump refuses a misaligned one
-python scripts/run_tree_study.py verify|run|report --exports outputs/features/pose58
-                                                 # the pre-registered tree study (outputs/diagnostics/
-                                                 # tree_study/PREREG.md): gates, fits, verdicts; CPU only
-python scripts/run_scene_audit.py features|run|report  # which information moves who / when (PIE scene
-                                                 # annotations; research PC); run_waiting_audit.py likewise
-                                                 # for standing / looking history
-python scripts/build_scene_sidecar.py build|check|same-dump  # the deep scene arm's input: the audit's scene
-                                                 # features encoded for a network (outputs/diagnostics/
-                                                 # deep_scene/PREREG.md); check = every window resolves
-python scripts/check_run_config.py --reference <run>/resolved_config.yaml --allow train.seed <--set flags>
-                                                 # refuse a run whose config differs from the reference by
-                                                 # anything but its intended flags (before or after training)
-python scripts/visualize.py    ...               # plots / qualitative panels
-python scripts/infer_video.py  ...               # needs [infer] (YOLO detect/track)
-python scripts/export_onnx.py  ...               # needs [export]; runs an onnxruntime parity check
-```
-
-Always evaluate `val` **before** `test`: thresholds are tuned on val and frozen for the test report, never
-tuned on test. See [CLAUDE.md](CLAUDE.md) for the full experimental-validity rules and imbalance policy.
-
-## Install
-
-Python **3.10–3.12** (the pinned `torch` / `numpy` wheels do not build on 3.13+).
+Python 3.10–3.12.
 
 ```bash
 python -m venv .venv
-# Windows: .venv\Scripts\activate    Unix: source .venv/bin/activate
+# Windows: .venv\Scripts\activate    Linux/macOS: source .venv/bin/activate
 pip install -e .[dev]
+
+ruff check .
+pytest -m "not slow"      # no dataset needed
 ```
 
-Optional extras:
+The pinned `torch==2.7.1` installs CPU wheels by default; for GPU training, install the CUDA build from the
+PyTorch index (see [setup.md](setup.md)). Optional extras: `.[infer]` for video inference with YOLO
+tracking, `.[export]` for ONNX export.
 
-- `pip install -e .[infer]` — YOLO detection/tracking for video inference (`ultralytics`, `lap`).
-- `pip install -e .[export]` — ONNX export + onnxruntime parity check.
-- `pip install rtmlib onnxruntime-gpu` — real pose extraction (`scripts/extract_pose.py` without
-  `--dry-run`; lab PC only, deliberately not a packaged extra).
-
-**CUDA:** the pinned `torch==2.7.1` resolves to CPU wheels by default. For GPU training, install the CUDA
-build from the appropriate PyTorch index URL.
-
-## Run the gate
+Training needs the PIE dataset. Typical flow:
 
 ```bash
-ruff check .
-pytest -m "not slow"
+python scripts/make_sequences.py --split all
+python scripts/build_lmdb.py --split val
+python scripts/train.py --set eval.model_type=full
+python scripts/evaluate.py --split val  --checkpoint <best.pth>
+python scripts/evaluate.py --split test --checkpoint <best.pth>
 ```
 
-Both must pass — the lint + test safety net for the codebase. `slow` tests need the PIE dataset or heavy
-IO and are excluded from CI.
+- [setup.md](setup.md): fresh machine to trained model, step by step.
+- [docs/commands.md](docs/commands.md): every script, plus a glossary of terms used in the code.
+
+## License
+
+[MIT](LICENSE)

@@ -5,10 +5,10 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "pedpredict"
 version = "1.0.0"
-description = "Multimodal pedestrian behavior prediction on the PIE dataset."
+description = "Pedestrian crossing prediction on the PIE dataset."
 readme = "README.md"
 requires-python = ">=3.10,<3.13"
-license = { text = "Proprietary" }
+license = { text = "MIT" }
 
 # Direct imports only (verified against OLD requirements.txt); transitive pins left
 # to the resolver per the "deliberately minimal" mandate. System-fragile / heavy
@@ -28,6 +28,7 @@ dependencies = [
     "psutil==7.0.0",
     "fvcore==0.1.5.post20221221",
     "timm==1.0.20",
+    "huggingface_hub<1.0",  # timm 1.0.20 imports names removed in huggingface_hub 1.x
     "PyTurboJPEG==1.8.0",
 ]
 
